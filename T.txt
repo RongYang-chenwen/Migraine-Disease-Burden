@@ -1,0 +1,527 @@
+library(tidyverse)
+library(ggplot2)
+library(forecast)
+library(tseries)
+library(INLA)
+library(patchwork)
+library(scales)
+library(RColorBrewer)
+library(gridExtra)
+library(reshape2)
+library(readxl)
+library(writexl)
+
+
+gbd_data <- read.csv("gbd_migraine_data.csv")
+
+
+g20_countries <- c("China", "United States", "India", "Brazil", "Russia", 
+                   "Japan", "Germany", "United Kingdom", "France", "Italy",
+                   "Canada", "South Korea", "Australia", "Mexico", "Indonesia",
+                   "Turkey", "Saudi Arabia", "Argentina", "South Africa")
+
+
+gbd_data_clean <- gbd_data %>%
+  filter(location_name %in% g20_countries,
+         year >= 1990,
+         year <= 2021) %>%
+  mutate(sex = factor(sex, levels = c("Male", "Female", "Both")),
+         age_group = factor(age_group))
+
+
+calculate_asr <- function(cases, population, standard_pop) {
+  age_specific_rates <- cases / population
+  weights <- standard_pop / sum(standard_pop)
+  asr <- sum(age_specific_rates * weights) * 100000
+  return(asr)
+}
+
+
+asr_data <- gbd_data_clean %>%
+  group_by(location_name, year, sex, measure) %>%
+  summarise(
+    asr = calculate_asr(val, population, standard_population),
+    lower = calculate_asr(lower, population, standard_population),
+    upper = calculate_asr(upper, population, standard_population),
+    .groups = "drop"
+  )
+
+
+calculate_eapc <- function(data) {
+  years <- data$year
+  rates <- data$asr
+  
+  model <- lm(log(rates) ~ years)
+  beta <- coef(model)[2]
+  beta_se <- summary(model)$coefficients[2, 2]
+  
+  eapc <- 100 * (exp(beta) - 1)
+  eapc_lower <- 100 * (exp(beta - 1.96 * beta_se) - 1)
+  eapc_upper <- 100 * (exp(beta + 1.96 * beta_se) - 1)
+  
+  return(data.frame(
+    eapc = eapc,
+    eapc_lower = eapc_lower,
+    eapc_upper = eapc_upper
+  ))
+}
+
+
+eapc_results <- asr_data %>%
+  group_by(location_name, sex, measure) %>%
+  nest() %>%
+  mutate(eapc_values = map(data, calculate_eapc)) %>%
+  unnest(eapc_values) %>%
+  select(-data)
+
+
+decomposition_analysis <- function(data, country, start_year, end_year) {
+  
+  data_start <- data %>% filter(location_name == country, year == start_year)
+  data_end <- data %>% filter(location_name == country, year == end_year)
+  
+  total_change <- sum(data_end$val) - sum(data_start$val)
+  
+  pop_growth <- sum(data_start$val) * 
+    (sum(data_end$population) / sum(data_start$population) - 1)
+  
+  age_structure <- sum(data_end$population * 
+    (data_end$val / data_end$population - 
+     weighted.mean(data_start$val / data_start$population, 
+                   data_start$population)))
+  
+  rate_change <- sum(data_end$population * 
+    (data_end$val / data_end$population - 
+     data_start$val / data_start$population))
+  
+  return(data.frame(
+    total_change = total_change,
+    pop_growth = pop_growth,
+    pop_growth_pct = pop_growth / total_change * 100,
+    age_structure = age_structure,
+    age_structure_pct = age_structure / total_change * 100,
+    rate_change = rate_change,
+    rate_change_pct = rate_change / total_change * 100
+  ))
+}
+
+
+china_decomp_male <- decomposition_analysis(
+  gbd_data_clean %>% filter(sex == "Male", measure == "Incidence"),
+  "China", 1990, 2021
+)
+
+china_decomp_female <- decomposition_analysis(
+  gbd_data_clean %>% filter(sex == "Female", measure == "Incidence"),
+  "China", 1990, 2021
+)
+
+
+forecast_burden <- function(data, country, sex_val, measure_val, h = 29) {
+  
+  ts_data <- data %>%
+    filter(location_name == country, 
+           sex == sex_val, 
+           measure == measure_val) %>%
+    arrange(year) %>%
+    pull(asr)
+  
+  ts_obj <- ts(ts_data, start = 1990, frequency = 1)
+  
+  es_model <- ets(ts_obj)
+  es_forecast <- forecast(es_model, h = h)
+  
+  adf_test <- adf.test(ts_obj)
+  
+  if(adf_test$p.value > 0.05) {
+    ts_diff <- diff(ts_obj)
+  } else {
+    ts_diff <- ts_obj
+  }
+  
+  arima_model <- auto.arima(ts_obj, stepwise = FALSE, approximation = FALSE)
+  arima_forecast <- forecast(arima_model, h = h)
+  
+  return(list(
+    es_model = es_model,
+    es_forecast = es_forecast,
+    arima_model = arima_model,
+    arima_forecast = arima_forecast
+  ))
+}
+
+
+china_prev_female_forecast <- forecast_burden(
+  asr_data, "China", "Female", "Prevalence"
+)
+
+china_prev_male_forecast <- forecast_burden(
+  asr_data, "China", "Male", "Prevalence"
+)
+
+
+validate_forecast <- function(data, country, sex_val, measure_val, 
+                              train_end = 2010, test_end = 2021) {
+  
+  train_data <- data %>%
+    filter(location_name == country, 
+           sex == sex_val, 
+           measure == measure_val,
+           year <= train_end) %>%
+    arrange(year) %>%
+    pull(asr)
+  
+  test_data <- data %>%
+    filter(location_name == country, 
+           sex == sex_val, 
+           measure == measure_val,
+           year > train_end,
+           year <= test_end) %>%
+    arrange(year) %>%
+    pull(asr)
+  
+  ts_train <- ts(train_data, start = 1990, frequency = 1)
+  h <- test_end - train_end
+  
+  es_model <- ets(ts_train)
+  es_pred <- forecast(es_model, h = h)$mean
+  
+  arima_model <- auto.arima(ts_train)
+  arima_pred <- forecast(arima_model, h = h)$mean
+  
+  rw_model <- rwf(ts_train, h = h, drift = TRUE)
+  rw_pred <- rw_model$mean
+  
+  mape_es <- mean(abs((test_data - es_pred) / test_data)) * 100
+  mape_arima <- mean(abs((test_data - arima_pred) / test_data)) * 100
+  mape_rw <- mean(abs((test_data - rw_pred) / test_data)) * 100
+  
+  rmse_es <- sqrt(mean((test_data - es_pred)^2))
+  rmse_arima <- sqrt(mean((test_data - arima_pred)^2))
+  rmse_rw <- sqrt(mean((test_data - rw_pred)^2))
+  
+  return(data.frame(
+    model = c("ES", "ARIMA", "Random Walk"),
+    mape = c(mape_es, mape_arima, mape_rw),
+    rmse = c(rmse_es, rmse_arima, rmse_rw)
+  ))
+}
+
+
+validation_results <- validate_forecast(asr_data, "China", "Female", "Prevalence")
+
+
+prepare_bapc_data <- function(data, country) {
+  
+  bapc_data <- data %>%
+    filter(location_name == country,
+           sex != "Both",
+           measure == "Incidence") %>%
+    mutate(
+      age_group_num = as.numeric(factor(age_group)),
+      period = year,
+      cohort = year - age_group_num * 5
+    ) %>%
+    group_by(sex, age_group_num, period, cohort) %>%
+    summarise(
+      cases = sum(val),
+      population = sum(population),
+      .groups = "drop"
+    )
+  
+  return(bapc_data)
+}
+
+
+run_bapc_model <- function(bapc_data, sex_val) {
+  
+  data_subset <- bapc_data %>% filter(sex == sex_val)
+  
+  formula <- cases ~ 
+    f(age_group_num, model = "rw2") +
+    f(period, model = "rw2") +
+    f(cohort, model = "rw2")
+  
+  model <- inla(formula,
+                family = "poisson",
+                data = data_subset,
+                E = population,
+                control.predictor = list(compute = TRUE),
+                control.compute = list(dic = TRUE, waic = TRUE))
+  
+  age_effect <- model$summary.random$age_group_num
+  period_effect <- model$summary.random$period
+  cohort_effect <- model$summary.random$cohort
+  
+  return(list(
+    model = model,
+    age_effect = age_effect,
+    period_effect = period_effect,
+    cohort_effect = cohort_effect
+  ))
+}
+
+
+china_bapc_data <- prepare_bapc_data(gbd_data_clean, "China")
+
+bapc_female <- run_bapc_model(china_bapc_data, "Female")
+bapc_male <- run_bapc_model(china_bapc_data, "Male")
+
+
+china_2021 <- gbd_data_clean %>%
+  filter(location_name == "China", year == 2021)
+
+p1 <- ggplot(china_2021 %>% filter(measure == "DALYs"), 
+             aes(x = age_group, y = val, fill = metric)) +
+  geom_bar(stat = "identity", position = "stack") +
+  facet_wrap(~sex) +
+  theme_minimal() +
+  labs(title = "DALYs Composition by Age and Sex in China (2021)",
+       x = "Age Group", y = "DALYs", fill = "Component") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+china_age_sex <- gbd_data_clean %>%
+  filter(location_name == "China", year == 2021, sex != "Both")
+
+p2 <- ggplot(china_age_sex, aes(x = age_group, y = val, color = sex, group = sex)) +
+  geom_line(linewidth = 1) +
+  geom_point() +
+  facet_wrap(~measure, scales = "free_y", ncol = 2) +
+  theme_minimal() +
+  labs(title = "Migraine Burden by Age and Sex in China (2021)",
+       x = "Age Group", y = "Absolute Numbers", color = "Sex") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+china_trends <- asr_data %>%
+  filter(location_name == "China", sex != "Both")
+
+p3 <- ggplot(china_trends, aes(x = year, y = asr, color = sex)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(aes(ymin = lower, ymax = upper, fill = sex), alpha = 0.2) +
+  facet_wrap(~measure, scales = "free_y", ncol = 2) +
+  theme_minimal() +
+  labs(title = "Temporal Trends of Migraine Burden in China (1990-2021)",
+       x = "Year", y = "Age-Standardized Rate (per 100,000)",
+       color = "Sex", fill = "Sex")
+
+
+china_age_time <- gbd_data_clean %>%
+  filter(location_name == "China", sex == "Female", measure == "Prevalence")
+
+p4 <- ggplot(china_age_time, aes(x = year, y = age_group, fill = val)) +
+  geom_tile() +
+  scale_fill_gradientn(colors = brewer.pal(9, "YlOrRd")) +
+  theme_minimal() +
+  labs(title = "Prevalence Heatmap by Age and Year (Female, China)",
+       x = "Year", y = "Age Group", fill = "Cases")
+
+
+china_total <- gbd_data_clean %>%
+  filter(location_name == "China") %>%
+  group_by(year, sex, measure) %>%
+  summarise(total = sum(val), .groups = "drop")
+
+p5 <- ggplot(china_total %>% filter(sex != "Both"), 
+             aes(x = year, y = total, color = sex)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~measure, scales = "free_y", ncol = 2) +
+  theme_minimal() +
+  labs(title = "Absolute Burden Trends in China (1990-2021)",
+       x = "Year", y = "Total Cases/DALYs", color = "Sex")
+
+
+forecast_df <- data.frame(
+  year = 2022:2050,
+  forecast = china_prev_female_forecast$arima_forecast$mean,
+  lower = china_prev_female_forecast$arima_forecast$lower[,2],
+  upper = china_prev_female_forecast$arima_forecast$upper[,2]
+)
+
+historical_df <- asr_data %>%
+  filter(location_name == "China", sex == "Female", measure == "Prevalence") %>%
+  select(year, asr)
+
+p6 <- ggplot() +
+  geom_line(data = historical_df, aes(x = year, y = asr), linewidth = 1) +
+  geom_line(data = forecast_df, aes(x = year, y = forecast), 
+            color = "blue", linewidth = 1, linetype = "dashed") +
+  geom_ribbon(data = forecast_df, aes(x = year, ymin = lower, ymax = upper),
+              fill = "blue", alpha = 0.2) +
+  theme_minimal() +
+  labs(title = "Forecast of Female Prevalence in China (2022-2050)",
+       x = "Year", y = "Age-Standardized Rate (per 100,000)")
+
+
+p7 <- ggplot(bapc_female$age_effect, aes(x = ID, y = mean)) +
+  geom_line(linewidth = 1, color = "red") +
+  geom_ribbon(aes(ymin = `0.025quant`, ymax = `0.975quant`), 
+              fill = "red", alpha = 0.2) +
+  theme_minimal() +
+  labs(title = "Age Effect (Female, China)",
+       x = "Age Group", y = "Relative Risk")
+
+p8 <- ggplot(bapc_female$period_effect, aes(x = ID, y = mean)) +
+  geom_line(linewidth = 1, color = "blue") +
+  geom_ribbon(aes(ymin = `0.025quant`, ymax = `0.975quant`), 
+              fill = "blue", alpha = 0.2) +
+  theme_minimal() +
+  labs(title = "Period Effect (Female, China)",
+       x = "Period (Year)", y = "Relative Risk")
+
+p9 <- ggplot(bapc_female$cohort_effect, aes(x = ID, y = mean)) +
+  geom_line(linewidth = 1, color = "green") +
+  geom_ribbon(aes(ymin = `0.025quant`, ymax = `0.975quant`), 
+              fill = "green", alpha = 0.2) +
+  theme_minimal() +
+  labs(title = "Cohort Effect (Female, China)",
+       x = "Birth Cohort", y = "Relative Risk")
+
+
+g20_2021 <- gbd_data_clean %>%
+  filter(year == 2021, sex == "Both")
+
+p10 <- ggplot(g20_2021 %>% filter(measure == "Prevalence"), 
+              aes(x = reorder(location_name, -val), y = val/1e6)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  theme_minimal() +
+  labs(title = "Prevalent Cases by G20 Country (2021)",
+       x = "Country", y = "Prevalent Cases (Millions)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+g20_asr_2021 <- asr_data %>%
+  filter(year == 2021, sex == "Both", measure == "Prevalence")
+
+p11 <- ggplot(g20_asr_2021, 
+              aes(x = reorder(location_name, -asr), y = asr)) +
+  geom_bar(stat = "identity", fill = "coral") +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.2) +
+  theme_minimal() +
+  labs(title = "Age-Standardized Prevalence Rate by G20 Country (2021)",
+       x = "Country", y = "ASR (per 100,000)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+g20_trends <- asr_data %>%
+  filter(sex != "Both", measure == "Prevalence")
+
+p12 <- ggplot(g20_trends, aes(x = year, y = asr, color = location_name)) +
+  geom_line(alpha = 0.6) +
+  facet_wrap(~sex) +
+  theme_minimal() +
+  labs(title = "Prevalence Trends Across G20 Countries (1990-2021)",
+       x = "Year", y = "Age-Standardized Rate", color = "Country") +
+  theme(legend.position = "bottom")
+
+
+g20_eapc <- eapc_results %>%
+  filter(measure == "Prevalence", sex != "Both")
+
+p13 <- ggplot(g20_eapc, 
+              aes(x = reorder(location_name, eapc), y = eapc, fill = sex)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  geom_errorbar(aes(ymin = eapc_lower, ymax = eapc_upper), 
+                position = position_dodge(0.9), width = 0.2) +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "EAPC of Prevalence by G20 Country (1990-2021)",
+       x = "Country", y = "EAPC (%)", fill = "Sex")
+
+
+g20_sex_ratio <- gbd_data_clean %>%
+  filter(year == 2021, measure == "Prevalence") %>%
+  select(location_name, sex, val) %>%
+  pivot_wider(names_from = sex, values_from = val) %>%
+  mutate(ratio = Female / Male)
+
+p14 <- ggplot(g20_sex_ratio, 
+              aes(x = reorder(location_name, -ratio), y = ratio)) +
+  geom_bar(stat = "identity", fill = "purple") +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "red") +
+  theme_minimal() +
+  labs(title = "Female-to-Male Prevalence Ratio by G20 Country (2021)",
+       x = "Country", y = "Female/Male Ratio") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+ggsave("figure1_china_dalys_composition.png", p1, width = 10, height = 6, dpi = 300)
+ggsave("figure2_china_age_sex_burden.png", p2, width = 12, height = 8, dpi = 300)
+ggsave("figure3_china_temporal_trends.png", p3, width = 12, height = 8, dpi = 300)
+ggsave("figure4_china_heatmap.png", p4, width = 10, height = 6, dpi = 300)
+ggsave("figure5_china_absolute_trends.png", p5, width = 12, height = 8, dpi = 300)
+ggsave("figure6_china_forecast.png", p6, width = 10, height = 6, dpi = 300)
+ggsave("figure7_bapc_age_effect.png", p7, width = 8, height = 6, dpi = 300)
+ggsave("figure8_bapc_period_effect.png", p8, width = 8, height = 6, dpi = 300)
+ggsave("figure9_bapc_cohort_effect.png", p9, width = 8, height = 6, dpi = 300)
+ggsave("figure10_g20_prevalent_cases.png", p10, width = 10, height = 6, dpi = 300)
+ggsave("figure11_g20_asr_prevalence.png", p11, width = 10, height = 6, dpi = 300)
+ggsave("figure12_g20_trends.png", p12, width = 12, height = 8, dpi = 300)
+ggsave("figure13_g20_eapc.png", p13, width = 10, height = 8, dpi = 300)
+ggsave("figure14_g20_sex_ratio.png", p14, width = 10, height = 6, dpi = 300)
+
+
+write_xlsx(list(
+  ASR_Data = asr_data,
+  EAPC_Results = eapc_results,
+  Decomposition_Male = china_decomp_male,
+  Decomposition_Female = china_decomp_female,
+  Validation_Results = validation_results,
+  BAPC_Age_Effect = bapc_female$age_effect,
+  BAPC_Period_Effect = bapc_female$period_effect,
+  BAPC_Cohort_Effect = bapc_female$cohort_effect
+), "supplementary_tables.xlsx")
+
+
+summary_stats <- gbd_data_clean %>%
+  group_by(location_name, year, sex, measure) %>%
+  summarise(
+    total = sum(val),
+    mean_age = weighted.mean(as.numeric(age_group), val),
+    .groups = "drop"
+  )
+
+
+correlation_analysis <- asr_data %>%
+  filter(measure %in% c("Prevalence", "DALYs")) %>%
+  select(location_name, year, sex, measure, asr) %>%
+  pivot_wider(names_from = measure, values_from = asr) %>%
+  group_by(location_name, sex) %>%
+  summarise(
+    correlation = cor(Prevalence, DALYs, use = "complete.obs"),
+    .groups = "drop"
+  )
+
+
+age_stratified_analysis <- gbd_data_clean %>%
+  mutate(age_category = case_when(
+    age_group %in% c("<5", "5-9", "10-14", "15-19") ~ "Youth",
+    age_group %in% c("20-24", "25-29", "30-34", "35-39", "40-44", 
+                     "45-49", "50-54") ~ "Working Age",
+    TRUE ~ "Elderly"
+  )) %>%
+  group_by(location_name, year, sex, age_category, measure) %>%
+  summarise(total = sum(val), .groups = "drop")
+
+
+all_forecasts <- expand.grid(
+  country = g20_countries,
+  sex = c("Male", "Female"),
+  measure = c("Prevalence", "Incidence", "DALYs", "YLDs")
+) %>%
+  rowwise() %>%
+  mutate(
+    forecast_result = list(tryCatch(
+      forecast_burden(asr_data, country, sex, measure),
+      error = function(e) NULL
+    ))
+  )
+
+
+print("Analysis complete. All results saved.")
+print(paste("Number of figures generated:", 14))
+print(paste("Supplementary tables saved to: supplementary_tables.xlsx"))
+
+
+sessionInfo()
